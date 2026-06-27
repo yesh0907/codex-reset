@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""
+codex-reset — check Codex rate-limit reset credits and usage.
+
+Reimplementation of the reset-checking logic from
+jordan-edai/codex-reset-watcher (a macOS Swift app) as a simple shell CLI.
+
+It reads your Codex login from ~/.codex/auth.json (or $CODEX_HOME/auth.json),
+decodes the JWT to resolve your ChatGPT account id, and calls the same
+backend endpoints the desktop app uses:
+  - https://chatgpt.com/backend-api/wham/rate-limit-reset-credits
+  - https://chatgpt.com/backend-api/wham/usage
+
+Usage:
+    codex-reset              # show usage windows + reset credits (default)
+    codex-reset credits      # only show reset credits
+    codex-reset usage        # only show usage / rate-limit windows
+    codex-reset json         # dump raw merged JSON for scripting
+    codex-reset --help
+
+Requires: Python 3.8+ (stdlib only). No pip installs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+RESET_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+TIMEOUT_SECONDS = 20
+
+AUTH_CLAIM = "https://api.openai.com/auth"
+
+
+# ---------- auth / jwt helpers ----------
+
+def codex_home() -> Path:
+    env = os.environ.get("CODEX_HOME", "").strip()
+    if env:
+        return Path(os.path.expanduser(env))
+    return Path.home() / ".codex"
+
+
+def load_auth() -> dict:
+    auth_path = codex_home() / "auth.json"
+    if not auth_path.exists():
+        sys.exit(f"error: no Codex login found at {auth_path}. "
+                 f"Open Codex and sign in first.")
+    try:
+        with auth_path.open() as fh:
+            return json.load(fh)
+    except json.JSONDecodeError:
+        sys.exit(f"error: could not parse {auth_path}. Sign in again.")
+
+
+def _b64url_decode(seg: str) -> bytes:
+    padding = "=" * (-len(seg) % 4)
+    return base64.urlsafe_b64decode(seg + padding)
+
+
+def jwt_payload(token: str | None) -> dict | None:
+    if not token:
+        return None
+    parts = token.split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        return json.loads(_b64url_decode(parts[1]))
+    except Exception:
+        return None
+
+
+def resolve_account_id(auth: dict) -> tuple[str | None, dict | None]:
+    """Return (account_id, identity_dict) mirroring CodexAuthContext resolution."""
+    tokens = auth.get("tokens", {}) or {}
+    access_token = tokens.get("access_token")
+    id_token = tokens.get("id_token")
+    fallback = tokens.get("account_id")
+
+    id_payload = jwt_payload(id_token)
+    id_auth = (id_payload or {}).get(AUTH_CLAIM) or {}
+    id_account = id_auth.get("chatgpt_account_id")
+
+    access_auth = (jwt_payload(access_token) or {}).get(AUTH_CLAIM) or {}
+    access_account = access_auth.get("chatgpt_account_id") or fallback
+
+    account_id = id_account or access_account
+    identity = {
+        "account_id": account_id,
+        "email": (id_payload or {}).get("email"),
+        "name": (id_payload or {}).get("name"),
+    }
+    return account_id, identity
+
+
+# ---------- http ----------
+
+def api_get(url: str, access_token: str, account_id: str | None) -> dict:
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("Authorization", f"Bearer {access_token}")
+    req.add_header("originator", "Codex Desktop")
+    req.add_header("OAI-Product-Sku", "CODEX")
+    req.add_header("Accept", "application/json")
+    if account_id:
+        req.add_header("ChatGPT-Account-Id", account_id)
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+            data = resp.read()
+            ctype = resp.headers.get("Content-Type", "")
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}")
+            if "json" not in ctype.lower():
+                raise RuntimeError(f"unexpected content-type {ctype!r}; sign in again")
+            return json.loads(data) if data else {}
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            retry = e.headers.get("Retry-After")
+            msg = f"rate-limited" + (f"; retry after {retry}s" if retry else "")
+            raise RuntimeError(msg)
+        if e.code in (401, 403):
+            raise RuntimeError(f"HTTP {e.code}: Codex rejected the login. Sign in again.")
+        raise RuntimeError(f"HTTP {e.code}")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"network error: {e.reason}")
+
+
+# ---------- formatting ----------
+
+def parse_iso(s: str | None) -> datetime | None:
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc).astimezone()
+        except ValueError:
+            continue
+    return None
+
+
+def fmt_dt(s: str | None) -> str:
+    dt = parse_iso(s)
+    return dt.strftime("%a %b %d, %I:%M %p") if dt else "-"
+
+
+def fmt_duration(seconds: int | None) -> str:
+    if seconds is None:
+        return "-"
+    s = max(0, int(seconds))
+    days, s = divmod(s, 86400)
+    hours, s = divmod(s, 3600)
+    mins, _ = divmod(s, 60)
+    if days:
+        return f"{days}d {hours}h" if hours else f"{days}d"
+    if hours:
+        return f"{hours}h {mins}m" if mins else f"{hours}h"
+    return f"{max(1, mins)}m"
+
+
+def reset_date_from_window(win: dict, now: float) -> datetime | None:
+    reset_at = win.get("reset_at")
+    if reset_at is None:
+        return None
+    secs = reset_at / 1000 if reset_at > 10_000_000_000 else reset_at
+    return datetime.fromtimestamp(secs, tz=timezone.utc).astimezone()
+
+
+def identity_label(identity: dict) -> str:
+    for key in ("email", "name"):
+        v = (identity.get(key) or "").strip()
+        if v:
+            return v
+    aid = identity.get("account_id")
+    if aid:
+        return f"Codex account …{aid[-6:]}"
+    return "Codex account"
+
+
+# ---------- renderers ----------
+
+def render_usage(usage: dict, now: float) -> None:
+    print("== Usage / rate-limit windows ==")
+    plan = usage.get("plan_type")
+    if plan:
+        print(f"plan: {plan}")
+    rl = usage.get("rate_limit") or {}
+    windows = []
+    if rl.get("primary_window"):
+        windows.append(("primary", rl["primary_window"]))
+    if rl.get("secondary_window"):
+        windows.append(("secondary", rl["secondary_window"]))
+    if not windows:
+        print("  no rate-limit windows reported")
+        return
+    for label, win in windows:
+        used = win.get("used_percent")
+        limit_secs = win.get("limit_window_seconds")
+        reset_after = win.get("reset_after_seconds")
+        reset_at = win.get("reset_at")
+        rdate = reset_date_from_window(win, now)
+        if rdate is None and reset_after is not None:
+            rdate = datetime.fromtimestamp(now + reset_after, tz=timezone.utc).astimezone()
+        title = f"{max(1, limit_secs // 3600)}h limit" if limit_secs else label
+        used_s = f"{used}%" if used is not None else "?"
+        print(f"  {title}: used {used_s}  resets {rdate.strftime('%a %b %d, %I:%M %p') if rdate else '-'}"
+              + (f"  (in {fmt_duration(reset_after)})" if reset_after is not None else ""))
+    rcc = usage.get("rate_limit_reset_credits") or {}
+    if rcc.get("available_count") is not None:
+        print(f"  reset credits available (usage endpoint): {rcc['available_count']}")
+
+
+def render_credits(resp: dict) -> None:
+    print("== Rate-limit reset credits ==")
+    credits = resp.get("credits") or []
+    available = resp.get("available_count")
+    if available is None:
+        available = sum(1 for c in credits if str(c.get("status", "")).lower() == "available")
+    print(f"available: {available}")
+    if not credits:
+        print("  (none)")
+    for c in credits:
+        status = c.get("status", "unknown")
+        rtype = c.get("reset_type", "unknown")
+        title = c.get("title")
+        exp = fmt_dt(c.get("expires_at"))
+        granted = fmt_dt(c.get("granted_at"))
+        line = f"  - [{status}] {rtype}"
+        if title:
+            line += f"  '{title}'"
+        print(line)
+        print(f"      granted {granted}   expires {exp}")
+
+
+# ---------- main ----------
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="codex-reset",
+        description="Check Codex rate-limit reset credits and usage from the shell.",
+    )
+    parser.add_argument(
+        "command", nargs="?", default="all",
+        choices=["all", "credits", "usage", "json"],
+        help="what to show (default: all)",
+    )
+    args = parser.parse_args()
+
+    auth = load_auth()
+    tokens = auth.get("tokens", {}) or {}
+    access_token = tokens.get("access_token")
+    if not access_token:
+        sys.exit("error: auth.json has no access_token. Sign in again.")
+    account_id, identity = resolve_account_id(auth)
+
+    now = time.time()
+    usage = {}
+    credits = {}
+    errors = []
+
+    if args.command in ("all", "usage", "json"):
+        try:
+            usage = api_get(USAGE_URL, access_token, account_id)
+        except Exception as e:
+            errors.append(f"usage: {e}")
+
+    if args.command in ("all", "credits", "json"):
+        try:
+            credits = api_get(RESET_CREDITS_URL, access_token, account_id)
+        except Exception as e:
+            errors.append(f"credits: {e}")
+
+    if args.command == "json":
+        out = {
+            "identity": identity,
+            "account_id": account_id,
+            "usage": usage,
+            "reset_credits": credits,
+            "errors": errors,
+        }
+        print(json.dumps(out, indent=2))
+        return 0 if not errors else 1
+
+    print(f"account: {identity_label(identity)}")
+    print()
+
+    if args.command in ("all", "usage"):
+        if usage:
+            render_usage(usage, now)
+        elif errors:
+            print(f"== Usage / rate-limit windows ==\n  error: {errors[0]}")
+        print()
+
+    if args.command in ("all", "credits"):
+        if credits:
+            render_credits(credits)
+        elif errors:
+            print(f"== Rate-limit reset credits ==\n  error: {errors[-1]}")
+
+    if errors:
+        print()
+        print("errors:")
+        for e in errors:
+            print(f"  - {e}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
